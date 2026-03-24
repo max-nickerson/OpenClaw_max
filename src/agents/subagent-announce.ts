@@ -380,11 +380,22 @@ function loadRequesterSessionEntry(requesterSessionKey: string) {
   return { cfg, entry, canonicalKey };
 }
 
-function buildAnnounceQueueKey(sessionKey: string, origin?: DeliveryContext): string {
+function buildAnnounceQueueKey(
+  sessionKey: string,
+  origin?: DeliveryContext,
+  requesterMessageId?: string,
+): string {
   const accountId = normalizeAccountId(origin?.accountId);
+  const messageId =
+    typeof requesterMessageId === "string" && requesterMessageId.trim()
+      ? requesterMessageId.trim()
+      : undefined;
   const parts = [sessionKey];
   if (accountId) {
     parts.push(`acct:${accountId}`);
+  }
+  if (messageId) {
+    parts.push(`msg:${messageId}`);
   }
   return parts.join(":");
 }
