@@ -38320,6 +38320,20 @@
       "hasChildren": false
     },
     {
+      "path": "commands.shellProfile",
+      "kind": "core",
+      "type": "string",
+      "required": false,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [
+        "storage"
+      ],
+      "label": "Shell Profile Path",
+      "help": "Path to a shell profile file to source before executing commands on gateway or node hosts. When set and non-empty, PowerShell, bash, and other shells will load this profile (e.g., for custom environment variables, aliases, functions). This setting does NOT apply to sandbox execution (host=sandbox) since the container has its own isolated filesystem. Leave unset for default behavior without profile loading.",
+      "hasChildren": false
+    },
+    {
       "path": "commands.text",
       "kind": "core",
       "type": "boolean",
