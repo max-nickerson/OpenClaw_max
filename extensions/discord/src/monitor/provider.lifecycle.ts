@@ -149,6 +149,10 @@ export async function runDiscordGatewayLifecycle(params: {
     if (!gateway) {
       return;
     }
+    // Mark before disconnecting so the resulting "Max reconnect attempts"
+    // error is classified as reconnect-aborted (not reconnect-exhausted) and
+    // does not stop the lifecycle.
+    params.gatewaySupervisor.markIntentionalAbort();
     gateway.options.reconnect = { maxAttempts: 0 };
     gateway.disconnect();
   };
