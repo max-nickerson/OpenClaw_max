@@ -27,6 +27,7 @@ Docs: https://docs.openclaw.ai
 - Agents/embedded replies: surface mid-turn 429 and overload failures when embedded runs end without a user-visible reply, while preserving successful media-only replies that still use legacy `mediaUrl`. (#50930) Thanks @infichen.
 - Agents/compaction: trigger timeout recovery compaction before retrying high-context LLM timeouts so embedded runs stop repeating oversized requests. (#46417) thanks @joeykrug.
 - Microsoft Teams/config: accept the existing `welcomeCard`, `groupWelcomeCard`, `promptStarters`, and feedback/reflection keys in strict config validation so already-supported Teams runtime settings stop failing schema checks. (#54679) Thanks @gumclaw.
+- Gateway: honor `agents.defaults.mediaMaxMb` for inbound attachment size validation across all gateway RPC entry points (`chat.send`, `agent.send`, share); previously this config key was ignored and the limit was always 5 MB. Values above the WS transport budget (~18.75 MiB) are clamped automatically. (#50215)
 
 ## 2026.3.24
 
