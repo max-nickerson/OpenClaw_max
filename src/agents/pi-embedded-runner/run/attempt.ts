@@ -86,6 +86,7 @@ import {
   applySkillEnvOverridesFromSnapshot,
   resolveSkillsPromptForRun,
 } from "../../skills.js";
+import { hasPluginStreamProvider, resolvePluginStreamFn } from "../../stream-provider-registry.js";
 import { buildSystemPromptParams } from "../../system-prompt-params.js";
 import { buildSystemPromptReport } from "../../system-prompt-report.js";
 import { sanitizeToolCallIdsForCloudCodeAssist } from "../../tool-call-id.js";
@@ -872,6 +873,21 @@ export async function runEmbeddedAttempt(
         // Anthropic Vertex AI: inject AnthropicVertex client into pi-ai's
         // streamAnthropic for GCP IAM auth instead of Anthropic API keys.
         activeSession.agent.streamFn = createAnthropicVertexStreamFnForModel(params.model);
+      } else if (params.model.api && hasPluginStreamProvider(params.model.api)) {
+        // Plugin-registered stream provider for non-standard API types.
+        // Plugins call api.registerStreamProvider() during load to hook in here.
+        const pluginStreamFn = await resolvePluginStreamFn({
+          api: params.model.api,
+          provider: params.provider,
+          modelId: params.modelId,
+          authStorage: params.authStorage,
+          sessionId: params.sessionId,
+          signal: runAbortController.signal,
+        });
+        activeSession.agent.streamFn = pluginStreamFn ?? streamSimple;
+        if (pluginStreamFn) {
+          ensureCustomApiRegistered(params.model.api, pluginStreamFn);
+        }
       } else {
         // Force a stable streamFn reference so vitest can reliably mock @mariozechner/pi-ai.
         activeSession.agent.streamFn = streamSimple;
