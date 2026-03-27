@@ -1,4 +1,5 @@
 import path from "node:path";
+import { registerPluginStreamProvider } from "../agents/stream-provider-registry.js";
 import type { AnyAgentTool } from "../agents/tools/common.js";
 import type { ChannelPlugin } from "../channels/plugins/types.js";
 import { registerContextEngineForOwner } from "../context-engine/registry.js";
@@ -1057,6 +1058,20 @@ export function createPluginRegistry(registryParams: PluginRegistryParams) {
           });
         }
       },
+      registerStreamProvider:
+        registrationMode === "full"
+          ? (apiId, factory) => {
+              const ok = registerPluginStreamProvider(record.id, apiId, factory);
+              if (!ok) {
+                pushDiagnostic({
+                  level: "warn",
+                  pluginId: record.id,
+                  source: record.source,
+                  message: `stream provider already registered for api: ${apiId}`,
+                });
+              }
+            }
+          : () => {},
       registerMemoryPromptSection: (builder) => {
         if (registrationMode !== "full") {
           return;
