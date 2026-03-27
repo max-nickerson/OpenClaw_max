@@ -21,6 +21,7 @@ export { readAgentMemoryFile } from "../plugins/memory-host/read-file.js";
 export { resolveMemoryBackendConfig } from "../plugins/memory-host/backend-config.js";
 export { emptyPluginConfigSchema } from "../plugins/config-schema.js";
 export { parseAgentSessionKey } from "../routing/session-key.js";
+export { extractUserIdFromSessionKey } from "../sessions/session-key-utils.js";
 export { defaultRuntime } from "../runtime.js";
 export { formatDocsLink } from "../terminal/links.js";
 export { colorize, isRich, theme } from "../terminal/theme.js";
