@@ -141,6 +141,11 @@ export const LEGACY_CONFIG_RULES: LegacyConfigRule[] = [
       'telegram.requireMention was removed; use channels.telegram.groups."*".requireMention instead (auto-migrated on load).',
   },
   {
+    path: ["channels", "telegram", "groupMentionsOnly"],
+    message:
+      'channels.telegram.groupMentionsOnly was removed; use channels.telegram.groups."*".requireMention instead (auto-migrated on load).',
+  },
+  {
     path: ["identity"],
     message: "identity was moved; use agents.list[].identity instead (auto-migrated on load).",
   },
