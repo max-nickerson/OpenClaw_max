@@ -1,7 +1,12 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import type { FsRoot } from "../config/types.tools.js";
 import { assertNoPathAliasEscape, PATH_ALIAS_POLICIES } from "../infra/path-alias-guards.js";
-import { isPathInside, normalizeWindowsPathForComparison } from "../infra/path-guards.js";
+import {
+  isNotFoundPathError,
+  isPathInside,
+  normalizeWindowsPathForComparison,
+} from "../infra/path-guards.js";
 import { normalizeToolParams } from "./pi-tools.params.js";
 import { resolveToolPathAgainstWorkspaceRoot } from "./pi-tools.read.js";
 import type { AnyAgentTool } from "./pi-tools.types.js";
@@ -64,10 +69,41 @@ export function validatePathAgainstRoots(
   }
 
   if (operation === "write" && match.access === "ro") {
-    const label = match.kind === "file" ? "file root" : "root";
+    throwReadOnlyRootError(resolvedPath, match);
+  }
+}
+
+function throwReadOnlyRootError(resolvedPath: string, match: FsRootResolved): never {
+  const label = match.kind === "file" ? "file root" : "root";
+  throw new Error(
+    `Access denied: path '${resolvedPath}' is inside read-only ${label} '${match.path}'`,
+  );
+}
+
+async function validateCanonicalTargetAgainstRoots(
+  resolvedPath: string,
+  operation: "read" | "write",
+  roots: FsRootResolved[],
+): Promise<void> {
+  let canonicalPath: string;
+  try {
+    canonicalPath = path.resolve(await fs.realpath(resolvedPath));
+  } catch (err) {
+    if (isNotFoundPathError(err)) {
+      return;
+    }
+    throw err;
+  }
+
+  const match = findMatchingRoot(canonicalPath, roots);
+  if (!match) {
     throw new Error(
-      `Access denied: path '${resolvedPath}' is inside read-only ${label} '${match.path}'`,
+      `Access denied: canonical target for '${resolvedPath}' is outside allowed filesystem roots`,
     );
+  }
+
+  if (operation === "write" && match.access === "ro") {
+    throwReadOnlyRootError(resolvedPath, match);
   }
 }
 
@@ -78,7 +114,11 @@ export function validatePathAgainstRoots(
 export async function assertAliasSafe(
   resolvedPath: string,
   roots: FsRootResolved[],
-  options?: { allowFinalSymlinkForUnlink?: boolean; allowFinalHardlinkForUnlink?: boolean },
+  options?: {
+    allowFinalSymlinkForUnlink?: boolean;
+    allowFinalHardlinkForUnlink?: boolean;
+    operation?: "read" | "write";
+  },
 ): Promise<void> {
   const candidate = path.resolve(resolvedPath);
   const match = findMatchingRoot(candidate, roots);
@@ -100,6 +140,12 @@ export async function assertAliasSafe(
     boundaryLabel: `fs root '${match.path}'`,
     policy,
   });
+
+  if (options?.allowFinalSymlinkForUnlink || options?.allowFinalHardlinkForUnlink) {
+    return;
+  }
+
+  await validateCanonicalTargetAgainstRoots(resolvedPath, options?.operation ?? "read", roots);
 }
 
 export function wrapToolMultiRootGuard(
@@ -133,7 +179,7 @@ export function wrapToolMultiRootGuard(
         // Step 1: lexical root matching + access mode check
         validatePathAgainstRoots(resolved, operation, roots);
         // Step 2: alias-safe check (symlinks, hardlinks)
-        await assertAliasSafe(resolved, roots);
+        await assertAliasSafe(resolved, roots, { operation });
       }
 
       return tool.execute(toolCallId, normalized ?? args, signal, onUpdate);

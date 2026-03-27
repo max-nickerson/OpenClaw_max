@@ -1,6 +1,9 @@
+import fs from "node:fs/promises";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
+import { withTempDir } from "../test-helpers/temp-dir.js";
 import {
+  assertAliasSafe,
   validatePathAgainstRoots,
   findMatchingRoot,
   type FsRootResolved,
@@ -152,4 +155,63 @@ describe("findMatchingRoot", () => {
     expect(match?.path).toBe("/data/context.md");
     expect(match?.kind).toBe("file");
   });
+});
+
+describe("assertAliasSafe", () => {
+  it.runIf(process.platform !== "win32")(
+    "rejects writes through a symlink alias to a read-only file root",
+    async () => {
+      await withTempDir(
+        { prefix: "openclaw-fs-roots-", parentDir: process.cwd() },
+        async (root) => {
+          const dataDir = path.join(root, "data");
+          await fs.mkdir(dataDir, { recursive: true });
+          const secretFile = path.join(dataDir, "secret.txt");
+          const aliasFile = path.join(dataDir, "alias.txt");
+          await fs.writeFile(secretFile, "secret");
+          await fs.symlink(secretFile, aliasFile);
+
+          const roots = makeRoots(
+            { path: dataDir, kind: "dir", access: "rw" },
+            { path: secretFile, kind: "file", access: "ro" },
+          );
+
+          expect(() => validatePathAgainstRoots(aliasFile, "write", roots)).not.toThrow();
+          await expect(assertAliasSafe(aliasFile, roots, { operation: "write" })).rejects.toThrow(
+            /read-only file root/,
+          );
+        },
+      );
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "preserves unlink semantics for final symlink aliases inside allowed dir roots",
+    async () => {
+      await withTempDir(
+        { prefix: "openclaw-fs-roots-", parentDir: process.cwd() },
+        async (root) => {
+          const dataDir = path.join(root, "data");
+          await fs.mkdir(dataDir, { recursive: true });
+          const secretFile = path.join(dataDir, "secret.txt");
+          const aliasFile = path.join(dataDir, "alias.txt");
+          await fs.writeFile(secretFile, "secret");
+          await fs.symlink(secretFile, aliasFile);
+
+          const roots = makeRoots(
+            { path: dataDir, kind: "dir", access: "rw" },
+            { path: secretFile, kind: "file", access: "ro" },
+          );
+
+          expect(() => validatePathAgainstRoots(aliasFile, "write", roots)).not.toThrow();
+          await expect(
+            assertAliasSafe(aliasFile, roots, {
+              operation: "write",
+              allowFinalSymlinkForUnlink: true,
+            }),
+          ).resolves.toBeUndefined();
+        },
+      );
+    },
+  );
 });
