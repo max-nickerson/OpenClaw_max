@@ -171,13 +171,63 @@ async function releaseHeldLock(
   }
 }
 
+type FileHandleInternal = Record<symbol, unknown> & {
+  fd: number;
+};
+
+function getFileHandleSymbols(handle: fs.FileHandle): {
+  kHandleSym?: symbol;
+  kFdSym?: symbol;
+  kHandle?: { releaseFD: () => void };
+  kFd?: number;
+} {
+  const internal = handle as unknown as FileHandleInternal;
+  const result: {
+    kHandleSym?: symbol;
+    kFdSym?: symbol;
+    kHandle?: { releaseFD: () => void };
+    kFd?: number;
+  } = {};
+  for (const sym of Object.getOwnPropertySymbols(handle)) {
+    const str = sym.toString();
+    if (str.includes("kHandle")) {
+      result.kHandleSym = sym;
+      result.kHandle = internal[sym] as { releaseFD: () => void };
+    }
+    if (str.includes("kFd")) {
+      result.kFdSym = sym;
+      result.kFd = internal[sym] as number;
+    }
+  }
+  return result;
+}
+
 /**
  * Synchronously release all held locks.
  * Used during process exit when async operations aren't reliable.
  */
 function releaseAllLocksSync(): void {
   for (const [sessionFile, held] of HELD_LOCKS) {
-    void held.handle.close().catch(() => undefined);
+    const fd = held.handle.fd;
+    try {
+      const symbols = getFileHandleSymbols(held.handle);
+      const internal = held.handle as unknown as FileHandleInternal;
+
+      if (symbols.kHandle?.releaseFD) {
+        symbols.kHandle.releaseFD();
+      }
+      fsSync.closeSync(fd);
+
+      if (symbols.kFdSym) {
+        internal[symbols.kFdSym] = -1;
+      }
+
+      if (symbols.kHandleSym) {
+        internal[symbols.kHandleSym] = null;
+      }
+    } catch {
+      // Ignore errors during cleanup - best effort
+    }
     try {
       fsSync.rmSync(held.lockPath, { force: true });
     } catch {
