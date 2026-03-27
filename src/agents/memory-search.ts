@@ -86,6 +86,13 @@ export type ResolvedMemorySearchConfig = {
     enabled: boolean;
     maxEntries?: number;
   };
+  /**
+   * Memory isolation settings for user-specific memory directories.
+   * When enabled with a userId, memory files are stored in memory/{userId}/.
+   */
+  isolation: {
+    enabled: boolean;
+  };
 };
 
 const DEFAULT_CHUNK_TOKENS = 400;
@@ -356,6 +363,10 @@ function mergeConfig(
           ? Math.max(1, Math.floor(cache.maxEntries))
           : undefined,
     },
+    // Memory isolation: default enabled=true, resolved at runtime with optional userId
+    isolation: {
+      enabled: true,
+    },
   };
 }
 
@@ -387,5 +398,12 @@ export function resolveMemorySearchConfig(
       'agents.*.memorySearch.multimodal does not support memorySearch.fallback. Set fallback to "none".',
     );
   }
-  return resolved;
+  // Merge isolation config from cfg.memory (global memory settings)
+  const isolationConfig = cfg.memory?.isolation;
+  return {
+    ...resolved,
+    isolation: {
+      enabled: isolationConfig?.enabled ?? true,
+    },
+  };
 }
