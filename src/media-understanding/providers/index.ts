@@ -6,11 +6,13 @@ import { googleProvider } from "./google/index.js";
 import { groqProvider } from "./groq/index.js";
 import { minimaxProvider } from "./minimax/index.js";
 import { openaiProvider } from "./openai/index.js";
+import { openrouterProvider } from "./openrouter/index.js";
 import { zaiProvider } from "./zai/index.js";
 
 const PROVIDERS: MediaUnderstandingProvider[] = [
   groqProvider,
   openaiProvider,
+  openrouterProvider,
   googleProvider,
   anthropicProvider,
   minimaxProvider,

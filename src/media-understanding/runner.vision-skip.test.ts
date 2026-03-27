@@ -5,6 +5,7 @@ import {
   buildProviderRegistry,
   createMediaAttachmentCache,
   normalizeMediaAttachments,
+  resolveAutoImageModel,
   runCapability,
 } from "./runner.js";
 
@@ -55,6 +56,23 @@ describe("runCapability image skip", () => {
       );
     } finally {
       await cache.cleanup();
+    }
+  });
+
+  it("uses active OpenRouter image models for auto image resolution", async () => {
+    vi.stubEnv("OPENROUTER_API_KEY", "test-openrouter-key");
+    try {
+      await expect(
+        resolveAutoImageModel({
+          cfg: {} as OpenClawConfig,
+          activeModel: { provider: "openrouter", model: "google/gemini-2.5-flash" },
+        }),
+      ).resolves.toEqual({
+        provider: "openrouter",
+        model: "google/gemini-2.5-flash",
+      });
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 });
