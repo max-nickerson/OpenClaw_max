@@ -69,10 +69,19 @@ export async function updateSessionStoreAfterAgentRun(params: {
     updatedAt: Date.now(),
     contextTokens,
   };
-  setSessionRuntimeModel(next, {
-    provider: providerUsed,
-    model: modelUsed,
-  });
+  // Do not persist a fallback model as the session's runtime model. If we did,
+  // resolveSessionModelRef would return the fallback on every subsequent request
+  // and the configured primary model would never be retried after it recovers.
+  // The fallback is an in-flight transient choice, not a durable session setting.
+  // Compute fallback-ness from the model/provider actually used vs. the configured
+  // defaults — always derived internally so callers cannot accidentally skip the guard.
+  const isFromFallback = modelUsed !== defaultModel || providerUsed !== defaultProvider;
+  if (!isFromFallback) {
+    setSessionRuntimeModel(next, {
+      provider: providerUsed,
+      model: modelUsed,
+    });
+  }
   if (isCliProvider(providerUsed, cfg)) {
     const cliSessionBinding = result.meta.agentMeta?.cliSessionBinding;
     if (cliSessionBinding?.sessionId?.trim()) {

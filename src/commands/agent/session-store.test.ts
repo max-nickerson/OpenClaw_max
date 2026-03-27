@@ -124,4 +124,96 @@ describe("updateSessionStoreAfterAgentRun", () => {
       "once",
     );
   });
+
+  it("does not persist fallback model into session store when model differs from default", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-session-store-"));
+    const storePath = path.join(dir, "sessions.json");
+    const sessionKey = `agent:test:fallback:${randomUUID()}`;
+    const sessionId = randomUUID();
+
+    const sessionStore: Record<string, SessionEntry> = {
+      [sessionKey]: {
+        sessionId,
+        updatedAt: Date.now(),
+        model: "gpt-5.3",
+        modelProvider: "openai",
+      },
+    };
+    await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2), "utf8");
+
+    await updateSessionStoreAfterAgentRun({
+      cfg: {} as never,
+      sessionId,
+      sessionKey,
+      storePath,
+      sessionStore,
+      defaultProvider: "openai",
+      defaultModel: "gpt-5.3",
+      fallbackProvider: "anthropic",
+      fallbackModel: "claude-sonnet-4-20250514",
+      result: {
+        payloads: [],
+        meta: {
+          aborted: false,
+          agentMeta: {
+            provider: "anthropic",
+            model: "claude-sonnet-4-20250514",
+            usage: { input: 100, output: 50 },
+          },
+        },
+      } as never,
+    });
+
+    const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
+    // The fallback model should NOT be persisted — session keeps the original model
+    expect(persisted?.model).not.toBe("claude-sonnet-4-20250514");
+    expect(persisted?.modelProvider).not.toBe("anthropic");
+  });
+
+  it("does not persist fallback model when agentMeta reports different provider/model than defaults", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-session-store-"));
+    const storePath = path.join(dir, "sessions.json");
+    const sessionKey = `agent:test:auto-fallback:${randomUUID()}`;
+    const sessionId = randomUUID();
+
+    const sessionStore: Record<string, SessionEntry> = {
+      [sessionKey]: {
+        sessionId,
+        updatedAt: Date.now(),
+        model: "gpt-5.3",
+        modelProvider: "openai",
+      },
+    };
+    await fs.writeFile(storePath, JSON.stringify(sessionStore, null, 2), "utf8");
+
+    // The function computes fallback-ness internally from agentMeta.model/provider
+    // vs. the configured defaults — isFromFallback is no longer an external parameter.
+    await updateSessionStoreAfterAgentRun({
+      cfg: {} as never,
+      sessionId,
+      sessionKey,
+      storePath,
+      sessionStore,
+      defaultProvider: "openai",
+      defaultModel: "gpt-5.3",
+      fallbackProvider: "anthropic",
+      fallbackModel: "claude-sonnet-4-20250514",
+      result: {
+        payloads: [],
+        meta: {
+          aborted: false,
+          agentMeta: {
+            provider: "anthropic",
+            model: "claude-sonnet-4-20250514",
+            usage: { input: 100, output: 50 },
+          },
+        },
+      } as never,
+    });
+
+    const persisted = loadSessionStore(storePath, { skipCache: true })[sessionKey];
+    // Fallback detection prevents persisting the fallback model into the session store
+    expect(persisted?.model).not.toBe("claude-sonnet-4-20250514");
+    expect(persisted?.modelProvider).not.toBe("anthropic");
+  });
 });
