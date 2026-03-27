@@ -63,7 +63,7 @@ android {
 
     defaultConfig {
         applicationId = "ai.openclaw.app"
-        minSdk = 31
+        minSdk = 26
         targetSdk = 36
         versionCode = 2026032500
         versionName = "2026.3.25"
