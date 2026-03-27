@@ -6900,6 +6900,64 @@
       "hasChildren": true
     },
     {
+      "path": "agents.list.*.tools.fs.roots",
+      "kind": "core",
+      "type": "array",
+      "required": false,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [],
+      "hasChildren": true
+    },
+    {
+      "path": "agents.list.*.tools.fs.roots.*",
+      "kind": "core",
+      "type": "object",
+      "required": false,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [],
+      "hasChildren": true
+    },
+    {
+      "path": "agents.list.*.tools.fs.roots.*.access",
+      "kind": "core",
+      "type": "string",
+      "required": true,
+      "enumValues": [
+        "ro",
+        "rw"
+      ],
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [],
+      "hasChildren": false
+    },
+    {
+      "path": "agents.list.*.tools.fs.roots.*.kind",
+      "kind": "core",
+      "type": "string",
+      "required": true,
+      "enumValues": [
+        "dir",
+        "file"
+      ],
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [],
+      "hasChildren": false
+    },
+    {
+      "path": "agents.list.*.tools.fs.roots.*.path",
+      "kind": "core",
+      "type": "string",
+      "required": true,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [],
+      "hasChildren": false
+    },
+    {
       "path": "agents.list.*.tools.fs.workspaceOnly",
       "kind": "core",
       "type": "boolean",
@@ -59969,7 +60027,7 @@
         "tools"
       ],
       "label": "Enable apply_patch",
-      "help": "Experimental. Enables apply_patch for OpenAI models when allowed by tool policy.",
+      "help": "Enable or disable apply_patch for OpenAI and OpenAI Codex models when allowed by tool policy (default: true).",
       "hasChildren": false
     },
     {
@@ -60300,6 +60358,82 @@
       "sensitive": false,
       "tags": [],
       "hasChildren": true
+    },
+    {
+      "path": "tools.fs.roots",
+      "kind": "core",
+      "type": "array",
+      "required": false,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [
+        "tools"
+      ],
+      "label": "FS roots",
+      "help": "Explicit filesystem roots with per-root access modes. When set, only paths within these roots are accessible to FS tools (read/write/edit/apply_patch). Each root specifies a path, kind (dir or file), and access mode (ro or rw). Takes precedence over workspaceOnly.",
+      "hasChildren": true
+    },
+    {
+      "path": "tools.fs.roots.*",
+      "kind": "core",
+      "type": "object",
+      "required": false,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [],
+      "hasChildren": true
+    },
+    {
+      "path": "tools.fs.roots.*.access",
+      "kind": "core",
+      "type": "string",
+      "required": true,
+      "enumValues": [
+        "ro",
+        "rw"
+      ],
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [
+        "access",
+        "tools"
+      ],
+      "label": "Access mode",
+      "help": "Access mode: 'ro' (read-only, rejects write/edit) or 'rw' (read-write).",
+      "hasChildren": false
+    },
+    {
+      "path": "tools.fs.roots.*.kind",
+      "kind": "core",
+      "type": "string",
+      "required": true,
+      "enumValues": [
+        "dir",
+        "file"
+      ],
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [
+        "tools"
+      ],
+      "label": "Root kind",
+      "help": "Root type: 'dir' allows recursive access to everything under the path, 'file' allows access to the exact file only.",
+      "hasChildren": false
+    },
+    {
+      "path": "tools.fs.roots.*.path",
+      "kind": "core",
+      "type": "string",
+      "required": true,
+      "deprecated": false,
+      "sensitive": false,
+      "tags": [
+        "storage",
+        "tools"
+      ],
+      "label": "Root path",
+      "help": "Absolute filesystem path for this root.",
+      "hasChildren": false
     },
     {
       "path": "tools.fs.workspaceOnly",
