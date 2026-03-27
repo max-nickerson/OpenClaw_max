@@ -1,6 +1,7 @@
 import {
   isTelegramExecApprovalApprover,
   isTelegramExecApprovalClientEnabled,
+  isTelegramExecApprovalTargetRecipient,
 } from "../../../extensions/telegram/api.js";
 import { callGateway } from "../../gateway/call.js";
 import { logVerbose } from "../../globals.js";
@@ -93,19 +94,19 @@ export const handleApproveCommand: CommandHandler = async (params, allowTextComm
   }
 
   if (params.command.channel === "telegram") {
-    if (
-      !isTelegramExecApprovalClientEnabled({ cfg: params.cfg, accountId: params.ctx.AccountId })
-    ) {
-      return {
-        shouldContinue: false,
-        reply: { text: "❌ Telegram exec approvals are not enabled for this bot account." },
-      };
-    }
-    if (
-      !isTelegramExecApprovalApprover({
+    const isExplicitApprover =
+      isTelegramExecApprovalClientEnabled({ cfg: params.cfg, accountId: params.ctx.AccountId }) &&
+      isTelegramExecApprovalApprover({
         cfg: params.cfg,
         accountId: params.ctx.AccountId,
         senderId: params.command.senderId,
+      });
+    if (
+      !isExplicitApprover &&
+      !isTelegramExecApprovalTargetRecipient({
+        cfg: params.cfg,
+        senderId: params.command.senderId,
+        accountId: params.ctx.AccountId,
       })
     ) {
       return {
