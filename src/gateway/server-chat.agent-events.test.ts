@@ -19,6 +19,7 @@ import {
   createChatRunState,
   createSessionEventSubscriberRegistry,
   createToolEventRecipientRegistry,
+  LATEST_SESSION_RUN_MAX_ENTRIES,
 } from "./server-chat.js";
 
 vi.mock("../config/config.js", () => ({
@@ -46,6 +47,7 @@ describe("agent event handler", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     resetAgentRunContextForTest();
   });
 
@@ -136,6 +138,21 @@ describe("agent event handler", () => {
     });
   }
 
+  function emitLifecycleError(
+    handler: ReturnType<typeof createHarness>["handler"],
+    runId: string,
+    error = "boom",
+    seq = 2,
+  ) {
+    handler({
+      runId,
+      seq,
+      stream: "lifecycle",
+      ts: Date.now(),
+      data: { phase: "error", error },
+    });
+  }
+
   function emitFallbackLifecycle(params: {
     handler: ReturnType<typeof createHarness>["handler"];
     runId: string;
@@ -163,6 +180,20 @@ describe("agent event handler", () => {
     };
   }
 
+  it("bounds latest session run tracking", () => {
+    const chatRunState = createChatRunState();
+
+    for (let i = 0; i <= LATEST_SESSION_RUN_MAX_ENTRIES; i += 1) {
+      chatRunState.markLatestSessionRun(`session-${i}`, `client-${i}`);
+    }
+
+    expect(chatRunState.latestSessionRuns.size).toBe(LATEST_SESSION_RUN_MAX_ENTRIES);
+    expect(chatRunState.getLatestSessionRun("session-0")).toBeUndefined();
+    expect(chatRunState.getLatestSessionRun(`session-${LATEST_SESSION_RUN_MAX_ENTRIES}`)).toBe(
+      `client-${LATEST_SESSION_RUN_MAX_ENTRIES}`,
+    );
+  });
+
   function expectSingleFinalChatPayload(broadcast: ReturnType<typeof vi.fn>) {
     const chatCalls = chatBroadcastCalls(broadcast);
     expect(chatCalls).toHaveLength(1);
@@ -189,6 +220,410 @@ describe("agent event handler", () => {
     expect(payload.message?.content?.[0]?.text).toBe("Hello world");
     expect(sessionChatCalls(nodeSendToSession)).toHaveLength(1);
     nowSpy?.mockRestore();
+  });
+
+  it("suppresses transient lifecycle errors when the same run later ends successfully", async () => {
+    vi.useFakeTimers();
+    const { broadcast, chatRunState, handler } = createHarness({
+      resolveSessionKeyForRun: () => "session-fallback",
+    });
+    chatRunState.registry.add("run-fallback", {
+      sessionKey: "session-fallback",
+      clientRunId: "client-fallback",
+    });
+
+    emitLifecycleError(handler, "run-fallback", "temporary rate limit", 1);
+
+    const terminalBeforeRecovery = chatBroadcastCalls(broadcast).filter(([, payload]) => {
+      const typed = payload as { state?: string };
+      return typed.state === "error" || typed.state === "final";
+    });
+    expect(terminalBeforeRecovery).toHaveLength(0);
+
+    handler({
+      runId: "run-fallback",
+      seq: 2,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "Recovered reply" },
+    });
+    emitLifecycleEnd(handler, "run-fallback", 3);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    const chatCalls = chatBroadcastCalls(broadcast);
+    const errorPayloads = chatCalls.filter(([, payload]) => {
+      const typed = payload as { state?: string };
+      return typed.state === "error";
+    });
+    expect(errorPayloads).toHaveLength(0);
+    const finalPayload = chatCalls
+      .map(
+        ([, payload]) =>
+          payload as {
+            state?: string;
+            message?: { content?: Array<{ text?: string }> };
+          },
+      )
+      .find((payload) => payload.state === "final");
+    expect(finalPayload?.message?.content?.[0]?.text).toBe("Recovered reply");
+  });
+
+  it("delays terminal lifecycle errors until the retry grace window expires", async () => {
+    vi.useFakeTimers();
+    const { broadcast, chatRunState, handler } = createHarness({
+      resolveSessionKeyForRun: () => "session-error",
+    });
+    chatRunState.registry.add("run-error", {
+      sessionKey: "session-error",
+      clientRunId: "client-error",
+    });
+
+    emitLifecycleError(handler, "run-error", "boom", 1);
+
+    const errorPayloads = () =>
+      chatBroadcastCalls(broadcast).filter(([, payload]) => {
+        const typed = payload as { state?: string };
+        return typed.state === "error";
+      });
+
+    expect(errorPayloads()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(errorPayloads()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(errorPayloads()).toHaveLength(1);
+  });
+
+  it("does not let a stale deferred-error timer finalize a rescheduled error early", async () => {
+    vi.useFakeTimers();
+    const { broadcast, chatRunState, handler } = createHarness({
+      resolveSessionKeyForRun: () => "session-race",
+    });
+    chatRunState.registry.add("run-race", {
+      sessionKey: "session-race",
+      clientRunId: "client-race",
+    });
+
+    emitLifecycleError(handler, "run-race", "boom-1", 1);
+    await vi.advanceTimersByTimeAsync(14_999);
+    emitLifecycleError(handler, "run-race", "boom-2", 2);
+
+    const errorPayloads = () =>
+      chatBroadcastCalls(broadcast).filter(([, payload]) => {
+        const typed = payload as { state?: string };
+        return typed.state === "error";
+      });
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(errorPayloads()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(errorPayloads()).toHaveLength(1);
+  });
+
+  it("does not clear deferred lifecycle errors on older out-of-order events", async () => {
+    vi.useFakeTimers();
+    const { broadcast, chatRunState, handler } = createHarness({
+      resolveSessionKeyForRun: () => "session-out-of-order",
+    });
+    chatRunState.registry.add("run-out-of-order", {
+      sessionKey: "session-out-of-order",
+      clientRunId: "client-out-of-order",
+    });
+
+    emitLifecycleError(handler, "run-out-of-order", "boom", 2);
+    handler({
+      runId: "run-out-of-order",
+      seq: 1,
+      stream: "assistant",
+      ts: Date.now(),
+      data: { text: "stale recovery" },
+    });
+
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    const errorPayloads = chatBroadcastCalls(broadcast).filter(([, payload]) => {
+      const typed = payload as { state?: string };
+      return typed.state === "error";
+    });
+    expect(errorPayloads).toHaveLength(1);
+  });
+
+  it("ignores deferred lifecycle errors after the session moves to a newer run", async () => {
+    vi.useFakeTimers();
+    const {
+      agentRunSeq,
+      broadcast,
+      broadcastToConnIds,
+      chatRunState,
+      handler,
+      sessionEventSubscribers,
+    } = createHarness({
+      resolveSessionKeyForRun: (runId) =>
+        runId === "run-old" || runId === "run-new" ? "session-shared" : undefined,
+    });
+    sessionEventSubscribers.subscribe("conn-session");
+    chatRunState.registry.add("run-old", {
+      sessionKey: "session-shared",
+      clientRunId: "client-old",
+    });
+
+    handler({
+      runId: "run-old",
+      seq: 1,
+      stream: "lifecycle",
+      ts: 1_000,
+      data: { phase: "start", startedAt: 1_000 },
+    });
+    emitLifecycleError(handler, "run-old", "temporary fallback", 2);
+    handler({
+      runId: "run-new",
+      seq: 1,
+      stream: "lifecycle",
+      ts: 2_000,
+      data: { phase: "start", startedAt: 2_000 },
+    });
+
+    broadcastToConnIds.mockClear();
+    persistGatewaySessionLifecycleEventMock.mockClear();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    const oldRunErrorPayloads = chatBroadcastCalls(broadcast).filter(([, payload]) => {
+      const typed = payload as { state?: string; runId?: string };
+      return typed.state === "error" && typed.runId === "client-old";
+    });
+    expect(oldRunErrorPayloads).toHaveLength(0);
+
+    const sessionErrorCalls = broadcastToConnIds.mock.calls.filter(([event, payload]) => {
+      const typed = payload as { phase?: string; runId?: string };
+      return event === "sessions.changed" && typed.phase === "error" && typed.runId === "run-old";
+    });
+    expect(sessionErrorCalls).toHaveLength(0);
+
+    const persistedErrorCalls = persistGatewaySessionLifecycleEventMock.mock.calls.filter(
+      ([params]) => {
+        const typed = params as {
+          sessionKey?: string;
+          event?: { runId?: string; data?: { phase?: string } };
+        };
+        return (
+          typed.sessionKey === "session-shared" &&
+          typed.event?.runId === "run-old" &&
+          typed.event?.data?.phase === "error"
+        );
+      },
+    );
+    expect(persistedErrorCalls).toHaveLength(0);
+    expect(chatRunState.registry.peek("run-old")).toBeUndefined();
+    expect(agentRunSeq.has("run-old")).toBe(false);
+    expect(agentRunSeq.has("client-old")).toBe(false);
+  });
+
+  it("ignores deferred lifecycle errors after a newer run has already completed", async () => {
+    vi.useFakeTimers();
+    const { broadcast, broadcastToConnIds, chatRunState, handler, sessionEventSubscribers } =
+      createHarness({
+        resolveSessionKeyForRun: (runId) =>
+          runId === "run-old-complete" || runId === "run-new-complete"
+            ? "session-complete"
+            : undefined,
+      });
+    sessionEventSubscribers.subscribe("conn-session");
+    chatRunState.registry.add("run-old-complete", {
+      sessionKey: "session-complete",
+      clientRunId: "client-old-complete",
+    });
+    chatRunState.registry.add("run-new-complete", {
+      sessionKey: "session-complete",
+      clientRunId: "client-new-complete",
+    });
+
+    handler({
+      runId: "run-old-complete",
+      seq: 1,
+      stream: "lifecycle",
+      ts: 1_000,
+      data: { phase: "start", startedAt: 1_000 },
+    });
+    emitLifecycleError(handler, "run-old-complete", "temporary fallback", 2);
+    handler({
+      runId: "run-new-complete",
+      seq: 1,
+      stream: "lifecycle",
+      ts: 2_000,
+      data: { phase: "start", startedAt: 2_000 },
+    });
+    emitLifecycleEnd(handler, "run-new-complete", 2);
+
+    broadcastToConnIds.mockClear();
+    persistGatewaySessionLifecycleEventMock.mockClear();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    const oldRunErrorPayloads = chatBroadcastCalls(broadcast).filter(([, payload]) => {
+      const typed = payload as { state?: string; runId?: string };
+      return typed.state === "error" && typed.runId === "client-old-complete";
+    });
+    expect(oldRunErrorPayloads).toHaveLength(0);
+
+    const sessionErrorCalls = broadcastToConnIds.mock.calls.filter(([event, payload]) => {
+      const typed = payload as { phase?: string; runId?: string };
+      return (
+        event === "sessions.changed" &&
+        typed.phase === "error" &&
+        typed.runId === "run-old-complete"
+      );
+    });
+    expect(sessionErrorCalls).toHaveLength(0);
+
+    const persistedErrorCalls = persistGatewaySessionLifecycleEventMock.mock.calls.filter(
+      ([params]) => {
+        const typed = params as {
+          sessionKey?: string;
+          event?: { runId?: string; data?: { phase?: string } };
+        };
+        return (
+          typed.sessionKey === "session-complete" &&
+          typed.event?.runId === "run-old-complete" &&
+          typed.event?.data?.phase === "error"
+        );
+      },
+    );
+    expect(persistedErrorCalls).toHaveLength(0);
+    expect(chatRunState.registry.peek("run-old-complete")).toBeUndefined();
+  });
+
+  it("ignores deferred lifecycle errors after a newer run finishes without lifecycle start", async () => {
+    vi.useFakeTimers();
+    const { broadcast, broadcastToConnIds, chatRunState, handler, sessionEventSubscribers } =
+      createHarness({
+        resolveSessionKeyForRun: (runId) =>
+          runId === "run-old-no-start" || runId === "run-new-no-start"
+            ? "session-no-start"
+            : undefined,
+      });
+    sessionEventSubscribers.subscribe("conn-session");
+    chatRunState.registry.add("run-old-no-start", {
+      sessionKey: "session-no-start",
+      clientRunId: "client-old-no-start",
+    });
+    chatRunState.registry.add("run-new-no-start", {
+      sessionKey: "session-no-start",
+      clientRunId: "client-new-no-start",
+    });
+
+    handler({
+      runId: "run-old-no-start",
+      seq: 1,
+      stream: "lifecycle",
+      ts: 1_000,
+      data: { phase: "start", startedAt: 1_000 },
+    });
+    emitLifecycleError(handler, "run-old-no-start", "temporary fallback", 2);
+    handler({
+      runId: "run-new-no-start",
+      seq: 1,
+      stream: "assistant",
+      ts: 2_000,
+      data: { text: "Recovered without lifecycle start" },
+    });
+    emitLifecycleEnd(handler, "run-new-no-start", 2);
+
+    broadcastToConnIds.mockClear();
+    persistGatewaySessionLifecycleEventMock.mockClear();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    const oldRunErrorPayloads = chatBroadcastCalls(broadcast).filter(([, payload]) => {
+      const typed = payload as { state?: string; runId?: string };
+      return typed.state === "error" && typed.runId === "client-old-no-start";
+    });
+    expect(oldRunErrorPayloads).toHaveLength(0);
+
+    const sessionErrorCalls = broadcastToConnIds.mock.calls.filter(([event, payload]) => {
+      const typed = payload as { phase?: string; runId?: string };
+      return (
+        event === "sessions.changed" &&
+        typed.phase === "error" &&
+        typed.runId === "run-old-no-start"
+      );
+    });
+    expect(sessionErrorCalls).toHaveLength(0);
+
+    const persistedErrorCalls = persistGatewaySessionLifecycleEventMock.mock.calls.filter(
+      ([params]) => {
+        const typed = params as {
+          sessionKey?: string;
+          event?: { runId?: string; data?: { phase?: string } };
+        };
+        return (
+          typed.sessionKey === "session-no-start" &&
+          typed.event?.runId === "run-old-no-start" &&
+          typed.event?.data?.phase === "error"
+        );
+      },
+    );
+    expect(persistedErrorCalls).toHaveLength(0);
+    expect(chatRunState.registry.peek("run-old-no-start")).toBeUndefined();
+  });
+
+  it("ignores deferred lifecycle errors after a newer session run starts without events", async () => {
+    vi.useFakeTimers();
+    const { broadcast, broadcastToConnIds, chatRunState, handler, sessionEventSubscribers } =
+      createHarness({
+        resolveSessionKeyForRun: (runId) =>
+          runId === "run-old-quiet" || runId === "run-new-quiet" ? "session-quiet" : undefined,
+      });
+    sessionEventSubscribers.subscribe("conn-session");
+    chatRunState.registry.add("run-old-quiet", {
+      sessionKey: "session-quiet",
+      clientRunId: "client-old-quiet",
+    });
+
+    handler({
+      runId: "run-old-quiet",
+      seq: 1,
+      stream: "lifecycle",
+      ts: 1_000,
+      data: { phase: "start", startedAt: 1_000 },
+    });
+    emitLifecycleError(handler, "run-old-quiet", "temporary fallback", 2);
+    chatRunState.markLatestSessionRun("session-quiet", "client-new-quiet");
+
+    broadcastToConnIds.mockClear();
+    persistGatewaySessionLifecycleEventMock.mockClear();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    const oldRunErrorPayloads = chatBroadcastCalls(broadcast).filter(([, payload]) => {
+      const typed = payload as { state?: string; runId?: string };
+      return typed.state === "error" && typed.runId === "client-old-quiet";
+    });
+    expect(oldRunErrorPayloads).toHaveLength(0);
+
+    const sessionErrorCalls = broadcastToConnIds.mock.calls.filter(([event, payload]) => {
+      const typed = payload as { phase?: string; runId?: string };
+      return (
+        event === "sessions.changed" && typed.phase === "error" && typed.runId === "run-old-quiet"
+      );
+    });
+    expect(sessionErrorCalls).toHaveLength(0);
+
+    const persistedErrorCalls = persistGatewaySessionLifecycleEventMock.mock.calls.filter(
+      ([params]) => {
+        const typed = params as {
+          sessionKey?: string;
+          event?: { runId?: string; data?: { phase?: string } };
+        };
+        return (
+          typed.sessionKey === "session-quiet" &&
+          typed.event?.runId === "run-old-quiet" &&
+          typed.event?.data?.phase === "error"
+        );
+      },
+    );
+    expect(persistedErrorCalls).toHaveLength(0);
+    expect(chatRunState.registry.peek("run-old-quiet")).toBeUndefined();
   });
 
   it("strips inline directives from assistant chat events", () => {

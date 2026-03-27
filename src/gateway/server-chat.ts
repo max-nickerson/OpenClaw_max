@@ -12,6 +12,22 @@ import {
 import { loadGatewaySessionRow, loadSessionEntry } from "./session-utils.js";
 import { formatForLog } from "./ws-log.js";
 
+/**
+ * Embedded runs can emit transient lifecycle `error` events while model/auth
+ * fallback is still in progress. Delay terminal chat/session cleanup so later
+ * same-run activity can supersede the transient failure. Keep this aligned
+ * with AGENT_RUN_ERROR_RETRY_GRACE_MS in server-methods/agent-job.ts so
+ * websocket chat events and agent.wait observe the same terminal semantics.
+ */
+const CHAT_LIFECYCLE_ERROR_RETRY_GRACE_MS = 15_000;
+const LATEST_SESSION_RUN_TTL_MS = 30 * 60 * 1000;
+export const LATEST_SESSION_RUN_MAX_ENTRIES = 4096;
+
+type LatestSessionRunEntry = {
+  clientRunId: string;
+  updatedAt: number;
+};
+
 function resolveHeartbeatAckMaxChars(): number {
   try {
     const cfg = loadConfig();
@@ -207,6 +223,9 @@ export type ChatRunState = {
   /** Length of text at the time of the last broadcast, used to avoid duplicate flushes. */
   deltaLastBroadcastLen: Map<string, number>;
   abortedRuns: Map<string, number>;
+  latestSessionRuns: Map<string, LatestSessionRunEntry>;
+  markLatestSessionRun: (sessionKey: string, clientRunId: string) => void;
+  getLatestSessionRun: (sessionKey: string) => string | undefined;
   clear: () => void;
 };
 
@@ -216,6 +235,53 @@ export function createChatRunState(): ChatRunState {
   const deltaSentAt = new Map<string, number>();
   const deltaLastBroadcastLen = new Map<string, number>();
   const abortedRuns = new Map<string, number>();
+  const latestSessionRuns = new Map<string, LatestSessionRunEntry>();
+
+  const pruneLatestSessionRuns = (now: number) => {
+    for (const [sessionKey, entry] of latestSessionRuns) {
+      if (now - entry.updatedAt >= LATEST_SESSION_RUN_TTL_MS) {
+        latestSessionRuns.delete(sessionKey);
+      }
+    }
+    const overflow = latestSessionRuns.size - LATEST_SESSION_RUN_MAX_ENTRIES;
+    if (overflow <= 0) {
+      return;
+    }
+    const keys = latestSessionRuns.keys();
+    for (let i = 0; i < overflow; i += 1) {
+      const next = keys.next();
+      if (next.done) {
+        break;
+      }
+      latestSessionRuns.delete(next.value);
+    }
+  };
+
+  const markLatestSessionRun = (sessionKey: string, clientRunId: string) => {
+    if (!sessionKey || !clientRunId) {
+      return;
+    }
+    const now = Date.now();
+    latestSessionRuns.delete(sessionKey);
+    latestSessionRuns.set(sessionKey, { clientRunId, updatedAt: now });
+    pruneLatestSessionRuns(now);
+  };
+
+  const getLatestSessionRun = (sessionKey: string) => {
+    if (!sessionKey) {
+      return undefined;
+    }
+    const entry = latestSessionRuns.get(sessionKey);
+    if (!entry) {
+      return undefined;
+    }
+    const now = Date.now();
+    if (now - entry.updatedAt >= LATEST_SESSION_RUN_TTL_MS) {
+      latestSessionRuns.delete(sessionKey);
+      return undefined;
+    }
+    return entry.clientRunId;
+  };
 
   const clear = () => {
     registry.clear();
@@ -223,6 +289,7 @@ export function createChatRunState(): ChatRunState {
     deltaSentAt.clear();
     deltaLastBroadcastLen.clear();
     abortedRuns.clear();
+    latestSessionRuns.clear();
   };
 
   return {
@@ -231,6 +298,9 @@ export function createChatRunState(): ChatRunState {
     deltaSentAt,
     deltaLastBroadcastLen,
     abortedRuns,
+    latestSessionRuns,
+    markLatestSessionRun,
+    getLatestSessionRun,
     clear,
   };
 }
@@ -463,6 +533,42 @@ export function createAgentEventHandler({
   toolEventRecipients,
   sessionEventSubscribers,
 }: AgentEventHandlerOptions) {
+  const pendingLifecycleErrors = new Map<
+    string,
+    {
+      timer: NodeJS.Timeout;
+      evt: AgentEventPayload;
+      sessionKey?: string;
+      clientRunId: string;
+      isControlUiVisible: boolean;
+    }
+  >();
+  const clearPendingLifecycleError = (runId: string) => {
+    const pending = pendingLifecycleErrors.get(runId);
+    if (!pending) {
+      return;
+    }
+    clearTimeout(pending.timer);
+    pendingLifecycleErrors.delete(runId);
+  };
+
+  const cleanupLifecycleTerminalState = (params: {
+    runId: string;
+    clientRunId: string;
+    sessionKey?: string;
+  }) => {
+    chatRunState.abortedRuns.delete(params.clientRunId);
+    chatRunState.abortedRuns.delete(params.runId);
+    chatRunState.buffers.delete(params.clientRunId);
+    chatRunState.deltaSentAt.delete(params.clientRunId);
+    chatRunState.deltaLastBroadcastLen.delete(params.clientRunId);
+    chatRunState.registry.remove(params.runId, params.clientRunId, params.sessionKey);
+    toolEventRecipients.markFinal(params.runId);
+    clearAgentRunContext(params.runId);
+    agentRunSeq.delete(params.runId);
+    agentRunSeq.delete(params.clientRunId);
+  };
+
   const buildSessionEventSnapshot = (sessionKey: string, evt?: AgentEventPayload) => {
     const row = loadGatewaySessionRow(sessionKey);
     const lifecyclePatch = evt
@@ -659,6 +765,106 @@ export function createAgentEventHandler({
     nodeSendToSession(sessionKey, "chat", payload);
   };
 
+  const finalizeLifecycleTerminal = (params: {
+    evt: AgentEventPayload;
+    phase: "end" | "error";
+    sessionKey?: string;
+    clientRunId: string;
+    isControlUiVisible: boolean;
+  }) => {
+    const { evt, phase, sessionKey, clientRunId, isControlUiVisible } = params;
+    const isAborted =
+      chatRunState.abortedRuns.has(clientRunId) || chatRunState.abortedRuns.has(evt.runId);
+    const stopReason = typeof evt.data?.stopReason === "string" ? evt.data.stopReason : undefined;
+
+    if (isControlUiVisible && sessionKey && !isAborted) {
+      const linked = chatRunState.registry.peek(evt.runId);
+      if (linked) {
+        chatRunState.registry.shift(evt.runId);
+        emitChatFinal(
+          linked.sessionKey,
+          linked.clientRunId,
+          evt.runId,
+          evt.seq,
+          phase === "error" ? "error" : "done",
+          evt.data?.error,
+          stopReason,
+        );
+      } else {
+        emitChatFinal(
+          sessionKey,
+          clientRunId,
+          evt.runId,
+          evt.seq,
+          phase === "error" ? "error" : "done",
+          evt.data?.error,
+          stopReason,
+        );
+      }
+    }
+
+    if (sessionKey) {
+      void persistGatewaySessionLifecycleEvent({ sessionKey, event: evt }).catch(() => undefined);
+      const sessionEventConnIds = sessionEventSubscribers.getAll();
+      if (sessionEventConnIds.size > 0) {
+        broadcastToConnIds(
+          "sessions.changed",
+          {
+            sessionKey,
+            phase,
+            runId: evt.runId,
+            ts: evt.ts,
+            ...buildSessionEventSnapshot(sessionKey, evt),
+          },
+          sessionEventConnIds,
+          { dropIfSlow: true },
+        );
+      }
+    }
+
+    cleanupLifecycleTerminalState({
+      runId: evt.runId,
+      clientRunId,
+      sessionKey,
+    });
+  };
+
+  const schedulePendingLifecycleError = (params: {
+    evt: AgentEventPayload;
+    sessionKey?: string;
+    clientRunId: string;
+    isControlUiVisible: boolean;
+  }) => {
+    clearPendingLifecycleError(params.evt.runId);
+    const timer = setTimeout(() => {
+      const pending = pendingLifecycleErrors.get(params.evt.runId);
+      if (!pending || pending.timer !== timer) {
+        return;
+      }
+      pendingLifecycleErrors.delete(params.evt.runId);
+      const latestSessionRunId = pending.sessionKey
+        ? chatRunState.getLatestSessionRun(pending.sessionKey)
+        : undefined;
+      if (latestSessionRunId && latestSessionRunId !== pending.clientRunId) {
+        cleanupLifecycleTerminalState({
+          runId: pending.evt.runId,
+          clientRunId: pending.clientRunId,
+          sessionKey: pending.sessionKey,
+        });
+        return;
+      }
+      finalizeLifecycleTerminal({
+        evt: pending.evt,
+        phase: "error",
+        sessionKey: pending.sessionKey,
+        clientRunId: pending.clientRunId,
+        isControlUiVisible: pending.isControlUiVisible,
+      });
+    }, CHAT_LIFECYCLE_ERROR_RETRY_GRACE_MS);
+    timer.unref?.();
+    pendingLifecycleErrors.set(params.evt.runId, { ...params, timer });
+  };
+
   const resolveToolVerboseLevel = (runId: string, sessionKey?: string) => {
     const runContext = getAgentRunContext(runId);
     const runVerbose = normalizeVerboseLevel(runContext?.verboseLevel);
@@ -691,11 +897,20 @@ export function createAgentEventHandler({
     const clientRunId = chatLink?.clientRunId ?? evt.runId;
     const eventRunId = chatLink?.clientRunId ?? evt.runId;
     const eventForClients = chatLink ? { ...evt, runId: eventRunId } : evt;
+    const lifecyclePhase =
+      evt.stream === "lifecycle" && typeof evt.data?.phase === "string" ? evt.data.phase : null;
     const isAborted =
       chatRunState.abortedRuns.has(clientRunId) || chatRunState.abortedRuns.has(evt.runId);
     // Include sessionKey so Control UI can filter tool streams per session.
     const agentPayload = sessionKey ? { ...eventForClients, sessionKey } : eventForClients;
+    const hasSeenRun = agentRunSeq.has(evt.runId);
     const last = agentRunSeq.get(evt.runId) ?? 0;
+    if (sessionKey && (lifecyclePhase === "start" || !hasSeenRun)) {
+      chatRunState.markLatestSessionRun(sessionKey, clientRunId);
+    }
+    if (lifecyclePhase !== "error" && evt.seq > last) {
+      clearPendingLifecycleError(evt.runId);
+    }
     const isToolEvent = evt.stream === "tool";
     const toolVerbose = isToolEvent ? resolveToolVerboseLevel(evt.runId, sessionKey) : "off";
     // Build tool payload: strip result/partialResult unless verbose=full
@@ -754,9 +969,6 @@ export function createAgentEventHandler({
       broadcast("agent", agentPayload);
     }
 
-    const lifecyclePhase =
-      evt.stream === "lifecycle" && typeof evt.data?.phase === "string" ? evt.data.phase : null;
-
     if (isControlUiVisible && sessionKey) {
       // Send tool events to node/channel subscribers only when verbose is enabled;
       // WS clients already received the event above via broadcastToConnIds.
@@ -765,57 +977,30 @@ export function createAgentEventHandler({
       }
       if (!isAborted && evt.stream === "assistant" && typeof evt.data?.text === "string") {
         emitChatDelta(sessionKey, clientRunId, evt.runId, evt.seq, evt.data.text, evt.data.delta);
-      } else if (!isAborted && (lifecyclePhase === "end" || lifecyclePhase === "error")) {
-        const evtStopReason =
-          typeof evt.data?.stopReason === "string" ? evt.data.stopReason : undefined;
-        if (chatLink) {
-          const finished = chatRunState.registry.shift(evt.runId);
-          if (!finished) {
-            clearAgentRunContext(evt.runId);
-            return;
-          }
-          emitChatFinal(
-            finished.sessionKey,
-            finished.clientRunId,
-            evt.runId,
-            evt.seq,
-            lifecyclePhase === "error" ? "error" : "done",
-            evt.data?.error,
-            evtStopReason,
-          );
-        } else {
-          emitChatFinal(
-            sessionKey,
-            eventRunId,
-            evt.runId,
-            evt.seq,
-            lifecyclePhase === "error" ? "error" : "done",
-            evt.data?.error,
-            evtStopReason,
-          );
-        }
-      } else if (isAborted && (lifecyclePhase === "end" || lifecyclePhase === "error")) {
-        chatRunState.abortedRuns.delete(clientRunId);
-        chatRunState.abortedRuns.delete(evt.runId);
-        chatRunState.buffers.delete(clientRunId);
-        chatRunState.deltaSentAt.delete(clientRunId);
-        if (chatLink) {
-          chatRunState.registry.remove(evt.runId, clientRunId, sessionKey);
-        }
       }
     }
 
-    if (lifecyclePhase === "end" || lifecyclePhase === "error") {
-      toolEventRecipients.markFinal(evt.runId);
-      clearAgentRunContext(evt.runId);
-      agentRunSeq.delete(evt.runId);
-      agentRunSeq.delete(clientRunId);
+    if (lifecyclePhase === "end") {
+      finalizeLifecycleTerminal({
+        evt,
+        phase: "end",
+        sessionKey,
+        clientRunId,
+        isControlUiVisible,
+      });
+      return;
+    }
+    if (lifecyclePhase === "error") {
+      schedulePendingLifecycleError({
+        evt,
+        sessionKey,
+        clientRunId,
+        isControlUiVisible,
+      });
+      return;
     }
 
-    if (
-      sessionKey &&
-      (lifecyclePhase === "start" || lifecyclePhase === "end" || lifecyclePhase === "error")
-    ) {
+    if (sessionKey && lifecyclePhase === "start") {
       void persistGatewaySessionLifecycleEvent({ sessionKey, event: evt }).catch(() => undefined);
       const sessionEventConnIds = sessionEventSubscribers.getAll();
       if (sessionEventConnIds.size > 0) {
